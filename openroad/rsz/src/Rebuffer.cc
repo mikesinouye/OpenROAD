@@ -2291,7 +2291,8 @@ void Rebuffer::insertAssuredOption(BnetSeq& opts,
 }
 
 FixedDelay Rebuffer::annotateArrivalDelays(const BufferedNetPtr& root,
-                                           FixedDelay slack_target)
+                                           FixedDelay slack_target,
+                                           const bool strict_assured)
 {
   sta::Delay slack_correction;
   std::tie(std::ignore, slack_correction, std::ignore) = drvrPinTiming(root);
@@ -2301,6 +2302,13 @@ FixedDelay Rebuffer::annotateArrivalDelays(const BufferedNetPtr& root,
     // (all slacks are FixedDelay::INF)
     slack_correction = 0;
     slack_target = -FixedDelay::INF;
+  } else if (strict_assured) {
+    // Clamp slack_target to root's driver-pin slack so per-node lerp
+    // thresholds never exceed node->slack() and root remains reproducible as
+    // the assured exemplar (avoids RSZ-0501).
+    const FixedDelay root_slack
+        = root->slack() + FixedDelay(slack_correction, resizer_);
+    slack_target = std::min(slack_target, root_slack);
   }
   // spread down arrival delay from the root of the tree to each
   // point on the tree
@@ -2459,7 +2467,7 @@ std::vector<Rebuffer::RankedOption> Rebuffer::recoverAreaTopK(
     int max_plans,
     bool strict_assured)
 {
-  slack_target = annotateArrivalDelays(root, slack_target);
+  slack_target = annotateArrivalDelays(root, slack_target, strict_assured);
   const BnetSeq top_opts
       = areaRecoveryOptions(root, slack_target, alpha, strict_assured);
 
@@ -2543,7 +2551,8 @@ BufferedNetPtr Rebuffer::recoverArea(const BufferedNetPtr& root,
                                      FixedDelay slack_target,
                                      float alpha)
 {
-  slack_target = annotateArrivalDelays(root, slack_target);
+  slack_target
+      = annotateArrivalDelays(root, slack_target, /*strict_assured=*/true);
   const BnetSeq top_opts
       = areaRecoveryOptions(root, slack_target, alpha, /*strict_assured=*/true);
 

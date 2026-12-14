@@ -78,6 +78,56 @@ class RebufferTestPeer
     rebuffer.init();
     rebuffer.initOnCorner(scene);
   }
+
+  static BufferedNetPtr makeBufferedNet(Rebuffer& rebuffer,
+                                        const sta::Pin* drvr_pin)
+  {
+    return rebuffer.makeBufferedNet(drvr_pin);
+  }
+
+  static void setPin(Rebuffer& rebuffer, sta::Pin* drvr_pin)
+  {
+    rebuffer.setPin(drvr_pin);
+  }
+
+  static void annotateLoadSlacks(Rebuffer& rebuffer,
+                                 BufferedNetPtr& bnet,
+                                 sta::Vertex* drvr)
+  {
+    rebuffer.annotateLoadSlacks(bnet, drvr);
+  }
+
+  static BufferedNetPtr bufferForTiming(Rebuffer& rebuffer,
+                                        const BufferedNetPtr& bnet)
+  {
+    return rebuffer.bufferForTiming(bnet, /*allow_topology_rewrite=*/false);
+  }
+
+  static FixedDelay slackAtDriverPin(Rebuffer& rebuffer,
+                                     const BufferedNetPtr& bnet)
+  {
+    return rebuffer.slackAtDriverPin(bnet);
+  }
+
+  static BufferedNetPtr recoverArea(Rebuffer& rebuffer,
+                                    const BufferedNetPtr& root,
+                                    FixedDelay slack_target,
+                                    float alpha)
+  {
+    return rebuffer.recoverArea(root, slack_target, alpha);
+  }
+
+  static std::vector<Rebuffer::RankedOption> recoverAreaTopK(
+      Rebuffer& rebuffer,
+      const BufferedNetPtr& root,
+      FixedDelay slack_target,
+      float alpha,
+      int max_plans,
+      bool strict_assured)
+  {
+    return rebuffer.recoverAreaTopK(
+        root, slack_target, alpha, max_plans, strict_assured);
+  }
 };
 
 class RepairDesignTestPeer
@@ -2493,6 +2543,80 @@ TEST_F(TestResizer, RepairDesignRecomputesAllDriversOnMultiDriverNet)
   const float delay_fresh = sta::delayAsFloat(sta_->graph()->arcDelay(
       cell_edge, cell_edge->timingArcSet()->arcs()[0], ap));
   EXPECT_EQ(delay_after_rd, delay_fresh);
+}
+
+TEST_F(TestResizer, AreaRecoveryClampsSlackTargetAboveRootSlack)
+{
+  setupTimeBorrowTiming("latch_borrow_chain.def", 0.84);
+
+  odb::dbTech* tech = db_->getTech();
+  odb::dbTechLayer* layer = tech->findLayer("metal3");
+  ASSERT_NE(layer, nullptr);
+  const double width_um
+      = static_cast<double>(layer->getWidth()) / tech->getDbUnitsPerMicron();
+  const double res_per_m = layer->getResistance() / width_um * 1e6;
+  const double cap_per_m
+      = (width_um * layer->getCapacitance() + 2 * layer->getEdgeCapacitance())
+        * 1e-12 * 1e6;
+  ep_.setHWireSignalRC(tech, sta_->cmdScene(), res_per_m, cap_per_m);
+  ep_.setVWireSignalRC(tech, sta_->cmdScene(), res_per_m, cap_per_m);
+  ep_.estimateWireParasitics();
+  sta_->updateTiming(true);
+  sta_->findRequireds();
+
+  Rebuffer& rebuffer = resizer_.rebuffer();
+  RebufferTestPeer::init(rebuffer, sta_->cmdScene());
+
+  sta::Pin* drvr_pin = nullptr;
+  BufferedNetPtr timing_tree;
+  for (odb::dbInst* inst : block_->getInsts()) {
+    for (odb::dbITerm* iterm : inst->getITerms()) {
+      if (iterm->getNet() == nullptr
+          || iterm->getIoType() != odb::dbIoType::OUTPUT
+          || iterm->getSigType() != odb::dbSigType::SIGNAL) {
+        continue;
+      }
+      sta::Pin* pin = db_network_->dbToSta(iterm);
+      BufferedNetPtr bnet = RebufferTestPeer::makeBufferedNet(rebuffer, pin);
+      if (bnet == nullptr) {
+        continue;
+      }
+      RebufferTestPeer::setPin(rebuffer, pin);
+      sta::Vertex* drvr = sta_->graph()->pinDrvrVertex(pin);
+      RebufferTestPeer::annotateLoadSlacks(rebuffer, bnet, drvr);
+      BufferedNetPtr candidate
+          = RebufferTestPeer::bufferForTiming(rebuffer, bnet);
+      if (candidate != nullptr && candidate->slackTransition() != nullptr) {
+        drvr_pin = pin;
+        timing_tree = candidate;
+        break;
+      }
+    }
+    if (timing_tree != nullptr) {
+      break;
+    }
+  }
+  ASSERT_NE(drvr_pin, nullptr);
+  ASSERT_NE(timing_tree, nullptr);
+
+  // Simulate a prior area-recovery pass falling back to a tree whose slack is
+  // strictly below the fixed target passed to subsequent passes.
+  const FixedDelay root_slack
+      = RebufferTestPeer::slackAtDriverPin(rebuffer, timing_tree);
+  const FixedDelay unreachable_target
+      = root_slack + FixedDelay(1.0e-9f, &resizer_);
+
+  BufferedNetPtr recovered = RebufferTestPeer::recoverArea(
+      rebuffer, timing_tree, unreachable_target, /*alpha=*/1.0f);
+  EXPECT_NE(recovered, nullptr);
+
+  const auto top_k = RebufferTestPeer::recoverAreaTopK(rebuffer,
+                                                       timing_tree,
+                                                       unreachable_target,
+                                                       /*alpha=*/1.0f,
+                                                       /*max_plans=*/1,
+                                                       /*strict_assured=*/true);
+  EXPECT_FALSE(top_k.empty());
 }
 
 }  // namespace rsz

@@ -630,9 +630,11 @@ class Rebuffer : public sta::dbStaState
       int plan_limit);
   // Annotate every node of root with its arrival delay from the driver and
   // return the slack target area recovery works against: -INF when the tree
-  // is unconstrained.
+  // is unconstrained.  With strict_assured, clamp the target to root's
+  // driver-pin slack so root remains reproducible as the assured exemplar.
   FixedDelay annotateArrivalDelays(const BufferedNetPtr& root,
-                                   FixedDelay slack_target);
+                                   FixedDelay slack_target,
+                                   bool strict_assured);
   // Every tree that drops or downsizes buffers of root while each node keeps
   // the slack alpha sets between its current slack and slack_target.  With
   // strict_assured, a node without such an option is an error.  Otherwise the
